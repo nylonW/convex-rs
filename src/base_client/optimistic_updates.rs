@@ -109,6 +109,22 @@ impl<'a> OptimisticLocalStore<'a> {
             },
         }
     }
+
+    /// Runs `update`, and takes back every change it made if it fails.
+    ///
+    /// Use this for an update that can fail partway, so that it either
+    /// applies as a whole or not at all.
+    pub fn transaction<E>(
+        &mut self,
+        update: impl FnOnce(&mut Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let before = self.results.clone();
+        let result = update(self);
+        if result.is_err() {
+            *self.results = before;
+        }
+        result
+    }
 }
 
 /// The query results the client shows: the ones from the server, with the

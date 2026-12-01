@@ -142,6 +142,23 @@ impl Harness {
         self.flush();
     }
 
+    /// The connection drops. Returns the journal each query is sent again
+    /// with.
+    async fn resent_journals(&mut self) -> BTreeMap<QueryId, Option<Option<String>>> {
+        self.client.resend_ongoing_queries_mutations().await;
+        let mut journals = BTreeMap::new();
+        while let Some(message) = self.client.pop_next_message() {
+            if let ClientMessage::ModifyQuerySet { modifications, .. } = message {
+                for modification in modifications {
+                    if let QuerySetModification::Add(query) = modification {
+                        journals.insert(query.query_id, query.journal);
+                    }
+                }
+            }
+        }
+        journals
+    }
+
     fn result(&self, subscriber_id: SubscriberId) -> Option<Value> {
         match self.client.latest_results().get(&subscriber_id)? {
             FunctionResult::Value(value) => Some(value.clone()),
@@ -448,50 +465,119 @@ async fn test_reconnect_without_failed_mutations_doesnt_change_results() {
     assert_eq!(t.result(messages), Some(list(&["a", "b"])));
 }
 
+/// A transition from `start_version` to timestamp `ts`, with a null result
+/// and a journal for each of `queries`.
+fn transition_with_journals(
+    start_version: StateVersion,
+    ts: u64,
+    queries: &[(QueryId, Option<&str>)],
+) -> ServerMessage {
+    ServerMessage::Transition {
+        start_version,
+        end_version: StateVersion {
+            ts: timestamp(ts),
+            ..start_version
+        },
+        modifications: queries
+            .iter()
+            .map(|(query_id, journal)| StateModification::QueryUpdated {
+                query_id: *query_id,
+                value: Value::Null,
+                journal: journal.map(String::from),
+                log_lines: LogLinesMessage(vec![]),
+            })
+            .collect(),
+        client_clock_skew: None,
+        server_ts: None,
+    }
+}
+
 #[tokio::test]
 async fn test_queries_are_resent_with_their_journal() {
     let mut t = Harness::new();
     let (_, paginated) = t.subscribe("messages:page", btreemap! {});
     let (_, plain) = t.subscribe("messages:list", btreemap! {});
-    let end_version = StateVersion {
-        ts: timestamp(1),
-        ..t.version
-    };
-    let updated = |query_id, journal: Option<&str>| StateModification::QueryUpdated {
-        query_id,
-        value: Value::Null,
-        journal: journal.map(String::from),
-        log_lines: LogLinesMessage(vec![]),
-    };
     t.client
-        .receive_message(ServerMessage::Transition {
-            start_version: t.version,
-            end_version,
-            modifications: vec![
-                updated(paginated, Some("the page ends here")),
-                updated(plain, None),
-            ],
-            client_clock_skew: None,
-            server_ts: None,
-        })
+        .receive_message(transition_with_journals(
+            t.version,
+            1,
+            &[(paginated, Some("the page ends here")), (plain, None)],
+        ))
         .expect("the transition failed");
 
-    t.client.resend_ongoing_queries_mutations().await;
-    let mut journals = BTreeMap::new();
-    while let Some(message) = t.client.pop_next_message() {
-        if let ClientMessage::ModifyQuerySet { modifications, .. } = message {
-            for modification in modifications {
-                if let QuerySetModification::Add(query) = modification {
-                    journals.insert(query.query_id, query.journal);
-                }
-            }
-        }
-    }
     assert_eq!(
-        journals,
+        t.resent_journals().await,
         btreemap! {
             paginated => Some(Some("the page ends here".to_string())),
             plain => Some(None),
         }
     );
+}
+
+#[tokio::test]
+async fn test_rejected_transition_doesnt_change_the_journal() {
+    let mut t = Harness::new();
+    let (_, paginated) = t.subscribe("messages:page", btreemap! {});
+    let first = transition_with_journals(t.version, 1, &[(paginated, Some("from the first"))]);
+    t.client
+        .receive_message(first)
+        .expect("the transition failed");
+
+    // Starts from the initial version, which the client has moved on from.
+    let stale = transition_with_journals(t.version, 2, &[(paginated, Some("from the stale"))]);
+    assert!(t.client.receive_message(stale).is_err());
+
+    assert_eq!(
+        t.resent_journals().await,
+        btreemap! { paginated => Some(Some("from the first".to_string())) }
+    );
+}
+
+#[test]
+fn test_failed_transaction_leaves_no_changes() {
+    let mut t = Harness::new();
+    let (messages, messages_id) = t.subscribe("messages:list", btreemap! {});
+    let (count, count_id) = t.subscribe("messages:count", btreemap! {});
+    t.transition(
+        1,
+        vec![(messages_id, list(&["a"])), (count_id, Value::Float64(1.0))],
+    );
+
+    let _first = t.mutation(append("messages:list", btreemap! {}, "x"));
+    // Changes the list and then the count, and fails in between once the
+    // list has more than two items.
+    let _second = t.mutation(Box::new(|local_store| {
+        let messages = udf_path("messages:list");
+        let count = udf_path("messages:count");
+        let _ = local_store.transaction(|local_store| {
+            let Some(Value::Array(items)) = local_store.get_query(&messages, &btreemap! {}) else {
+                return Err(());
+            };
+            let mut items = items.clone();
+            items.push("b".into());
+            let num_items = items.len();
+            local_store.set_query(&messages, &btreemap! {}, Some(Value::Array(items)));
+            if num_items > 3 {
+                return Err(());
+            }
+            let num_items = Value::Float64(num_items as f64);
+            local_store.set_query(&count, &btreemap! {}, Some(num_items));
+            Ok(())
+        });
+    }));
+    assert_eq!(t.result(messages), Some(list(&["a", "x", "b"])));
+    assert_eq!(t.result(count), Some(Value::Float64(3.0)));
+
+    // The updates run again on the new results. The second one fails now,
+    // after changing the list. That change is taken back, and the first
+    // update's stays.
+    t.transition(
+        2,
+        vec![
+            (messages_id, list(&["a", "c"])),
+            (count_id, Value::Float64(2.0)),
+        ],
+    );
+    assert_eq!(t.result(messages), Some(list(&["a", "c", "x"])));
+    assert_eq!(t.result(count), Some(Value::Float64(2.0)));
 }

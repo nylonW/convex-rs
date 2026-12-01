@@ -220,25 +220,16 @@ impl LocalSyncState {
         self.query_id_to_token.get(&query_id).cloned()
     }
 
-    /// Remember the journals in a transition, to send them back when the
+    /// Remember the journals of a transition, to send them back when the
     /// queries are resent after a reconnect.
-    fn save_query_journals(&mut self, modifications: &[StateModification<Value>]) {
-        for modification in modifications {
-            let (query_id, journal) = match modification {
-                StateModification::QueryUpdated {
-                    query_id, journal, ..
-                }
-                | StateModification::QueryFailed {
-                    query_id, journal, ..
-                } => (query_id, journal),
-                StateModification::QueryRemoved { .. } => continue,
-            };
+    fn save_query_journals(&mut self, journals: Vec<(QueryId, SerializedQueryJournal)>) {
+        for (query_id, journal) in journals {
             // We may have unsubscribed from the query already.
-            let Some(query_token) = self.query_id_to_token.get(query_id) else {
+            let Some(query_token) = self.query_id_to_token.get(&query_id) else {
                 continue;
             };
             if let Some(local_query) = self.query_set.get_mut(query_token) {
-                local_query.journal = Some(journal.clone());
+                local_query.journal = Some(journal);
             }
         }
     }
@@ -308,6 +299,24 @@ impl LocalSyncState {
 
         messages
     }
+}
+
+/// The journal of every query a transition has a result for.
+fn query_journals(
+    modifications: &[StateModification<Value>],
+) -> Vec<(QueryId, SerializedQueryJournal)> {
+    modifications
+        .iter()
+        .filter_map(|modification| match modification {
+            StateModification::QueryUpdated {
+                query_id, journal, ..
+            }
+            | StateModification::QueryFailed {
+                query_id, journal, ..
+            } => Some((*query_id, journal.clone())),
+            StateModification::QueryRemoved { .. } => None,
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -730,8 +739,12 @@ impl BaseConvexClient {
                 ..
             } => {
                 self.observe_timestamp(end_version.ts);
-                self.state.save_query_journals(modifications);
+                // Kept only once the transition is known to be valid. One
+                // that isn't must not leave its journals behind, to be sent
+                // back with the queries after the reconnect it causes.
+                let journals = query_journals(modifications);
                 self.remote_query_set.transition(message)?;
+                self.state.save_query_journals(journals);
                 let completed_requests = self
                     .request_manager
                     .remove_and_notify_completed(end_version.ts);

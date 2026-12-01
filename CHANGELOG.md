@@ -4,6 +4,8 @@
   `BaseConvexClient::mutation_with_optimistic_update` take an update that
   changes the local query results until the mutation completes (matches TS/JS
   client)
+- `OptimisticLocalStore::transaction` runs an update that can fail, and takes
+  back its changes if it does
 - `BaseConvexClient::receive_message` now also returns the query results when a
   mutation response undoes an optimistic update
 - Re-export `UdfPath` from `convex_sync_types`
