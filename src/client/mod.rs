@@ -340,7 +340,14 @@ impl ConvexClient {
             .send(ClientRequest::Mutation(request, tx))?;
 
         let res = rx.await?;
-        Ok(res.await?)
+        let result = res.await?;
+        // The worker completes the mutation just before it sends the query
+        // results that reflect it to subscriptions. Wait for that, so the
+        // caller finds them there.
+        let (tx, rx) = oneshot::channel();
+        self.request_sender.send(ClientRequest::Sync(tx))?;
+        rx.await?;
+        Ok(result)
     }
 
     /// Perform an action `name` with `args` and return a future

@@ -10,6 +10,12 @@
 - Fix `subscribe`, `mutation` and `action` hanging, or failing with "channel
   closed", while the client has no connection. The requests are now taken right
   away and sent once the client reconnects
+- `mutation(...).await` now also completes only after subscriptions have been
+  sent the query results that reflect the write
+- Fix a task that kept a thread busy forever when the client was dropped while
+  its connection was failing
+- Disable Nagle's algorithm on the WebSocket's connection, so a message sent
+  right after another one isn't held back
 
 # 0.11.1
 

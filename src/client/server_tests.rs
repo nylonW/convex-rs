@@ -68,6 +68,7 @@ impl FakeServer {
         let (stream, _) = tokio::time::timeout(TIMEOUT, self.listener.accept())
             .await
             .context("the client didn't connect")??;
+        stream.set_nodelay(true)?;
         Ok(FakeConnection {
             ws: accept_async(stream).await?,
         })
@@ -432,7 +433,14 @@ async fn test_requests_are_taken_while_disconnected() -> anyhow::Result<()> {
         listener: TcpListener::bind(address).await?,
     };
     let mut connection = tokio::time::timeout(Duration::from_secs(30), server.accept()).await??;
-    let (query_set, queries) = connection.receive_query_set().await?;
+    // The client may have reconnected before the subscription was made, in
+    // which case it first sends a query set without the query.
+    let (query_set, queries) = loop {
+        let (query_set, queries) = connection.receive_query_set().await?;
+        if !queries.is_empty() {
+            break (query_set, queries);
+        }
+    };
     let request_id = connection.receive_mutation().await?;
     connection
         .send(mutation_response(request_id, Ok(Value::Null), Some(ts(1)?)))
@@ -449,5 +457,126 @@ async fn test_requests_are_taken_while_disconnected() -> anyhow::Result<()> {
         tokio::time::timeout(TIMEOUT, mutation).await???,
         FunctionResult::Value(Value::Null)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_requests_are_taken_long_after_the_connection_was_lost() -> anyhow::Result<()> {
+    let server = FakeServer::start().await?;
+    let url = server.url()?;
+    drop(server);
+    let mut client = ConvexClient::new(&url).await?;
+    // By now the client waits seconds between its attempts to connect.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    for _ in 0..20 {
+        let mut subscription = tokio::time::timeout(
+            Duration::from_millis(250),
+            client.subscribe("messages:list", btreemap! {}),
+        )
+        .await??;
+        let path: UdfPath = "messages:list".parse()?;
+        let mut mutation_client = client.clone();
+        tokio::spawn(async move {
+            mutation_client
+                .mutation_with_optimistic_update(
+                    "messages:send",
+                    btreemap! {},
+                    move |local_store| {
+                        local_store.set_query(&path, &btreemap! {}, Some(list(&["b"])));
+                    },
+                )
+                .await
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(250), subscription.next()).await?,
+            Some(FunctionResult::Value(list(&["b"])))
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(())
+}
+
+// On several threads, so the mutation's task can run while the client worker
+// is still handling the transition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_mutation_completes_after_subscriptions_got_its_result() -> anyhow::Result<()> {
+    let server = FakeServer::start().await?;
+    let mut client = ConvexClient::new(&server.url()?).await?;
+    let mut connection = server.accept().await?;
+    let subscription =
+        tokio::time::timeout(TIMEOUT, client.subscribe("messages:list", btreemap! {})).await??;
+    let mut query_results = client.watch_all();
+    let (query_set, queries) = connection.receive_query_set().await?;
+    let mut version = StateVersion::initial();
+
+    for timestamp in 1..=300u64 {
+        let mut mutation_client = client.clone();
+        let mutation = tokio::spawn(async move {
+            mutation_client
+                .mutation("messages:send", btreemap! {})
+                .await
+        });
+        let request_id = connection.receive_mutation().await?;
+        connection
+            .send(mutation_response(
+                request_id,
+                Ok(Value::Null),
+                Some(ts(timestamp)?),
+            ))
+            .await?;
+        let value = Value::from(timestamp as i64);
+        let (message, end) = transition(
+            version,
+            query_set,
+            ts(timestamp)?,
+            queries[0],
+            value.clone(),
+        );
+        version = end;
+        connection.send(message).await?;
+        tokio::time::timeout(TIMEOUT, mutation).await???;
+
+        // The results that reflect the mutation are waiting already.
+        let results = futures::FutureExt::now_or_never(query_results.next())
+            .flatten()
+            .context("the query results weren't sent yet")?;
+        assert_eq!(
+            results.get(subscription.id()),
+            Some(&FunctionResult::Value(value))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_dropping_the_client_while_disconnected_stops_its_tasks() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let alive_tasks = runtime.block_on(async {
+        // Nothing listens on the server's address, so the client keeps
+        // failing to connect.
+        let server = FakeServer::start().await?;
+        let url = server.url()?;
+        drop(server);
+        let client = ConvexClient::new(&url).await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(client);
+
+        let metrics = tokio::runtime::Handle::current().metrics();
+        for _ in 0..100 {
+            if metrics.num_alive_tasks() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(metrics.num_alive_tasks())
+    })?;
+    // A task that's still alive is one that can't be stopped, so don't wait
+    // for it.
+    runtime.shutdown_background();
+    assert_eq!(alive_tasks, 0);
     Ok(())
 }

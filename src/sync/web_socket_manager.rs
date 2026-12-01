@@ -36,7 +36,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_with_config,
     tungstenite::{
         self,
         client::IntoClientRequest,
@@ -198,12 +198,17 @@ impl WebSocketWorker {
             let _ = worker.on_response.send(ProtocolResponse::Failure);
             tracing::debug!("Waiting for base client to acknowledge reconnect");
             loop {
-                let request = worker.internal_receiver.next().await;
+                let Some(request) = worker.internal_receiver.next().await else {
+                    // The manager was dropped, which aborts this task. Wait
+                    // for that here, since a loop that never waits can't be
+                    // aborted and would keep a thread busy forever.
+                    return std::future::pending().await;
+                };
                 // TODO: There is a potential issue where we have multiple queued reconnect
                 // requests in which case max_observed_timestamp might be lower than actually
                 // observed. This is fine since it will never cause errors. Will can fix this
                 // when we restructure the wider protocol to be a single routine.
-                if let Some(WebSocketRequest::Reconnect(reconnect)) = request {
+                if let WebSocketRequest::Reconnect(reconnect) = request {
                     max_observed_timestamp = reconnect.max_observed_timestamp;
                     let _ = worker.on_response.send(ProtocolResponse::ReconnectStarted);
                     break;
@@ -323,17 +328,23 @@ impl WebSocketInternal {
             "Convex-Client",
             client_id.try_into().context("Bad client id")?,
         );
-        let (ws_stream, response) = connect_async(request).await.map_err(|e| {
-            if let tungstenite::Error::Http(ref response) = e {
-                let body = response
-                    .body()
-                    .as_deref()
-                    .map(String::from_utf8_lossy)
-                    .unwrap_or_default();
-                return anyhow::anyhow!("Connection to {ws_url} failed: {e}: {body}");
-            }
-            anyhow::anyhow!("Connection to {ws_url} failed: {e}")
-        })?;
+        // Without Nagle's algorithm, like browsers do for WebSockets. With it,
+        // a message sent right after another one waits for the server to
+        // acknowledge the first, which can take tens of milliseconds.
+        let disable_nagle = true;
+        let (ws_stream, response) = connect_async_with_config(request, None, disable_nagle)
+            .await
+            .map_err(|e| {
+                if let tungstenite::Error::Http(ref response) = e {
+                    let body = response
+                        .body()
+                        .as_deref()
+                        .map(String::from_utf8_lossy)
+                        .unwrap_or_default();
+                    return anyhow::anyhow!("Connection to {ws_url} failed: {e}: {body}");
+                }
+                anyhow::anyhow!("Connection to {ws_url} failed: {e}")
+            })?;
 
         if let Some(msg) = deprecation_message(response.headers()) {
             tracing::warn!("{msg}");

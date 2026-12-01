@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     convert::Infallible,
+    future::Future,
     time::Duration,
 };
 
@@ -56,6 +57,9 @@ pub enum ClientRequest {
     ),
     Unsubscribe(UnsubscribeRequest),
     Authenticate(Option<AuthTokenFetcher>),
+    /// Answered once every server message handled so far has been passed on
+    /// to the watchers of query results.
+    Sync(oneshot::Sender<()>),
 }
 
 pub struct MutationRequest {
@@ -107,19 +111,13 @@ pub async fn worker<T: SyncProtocol>(
         tracing::error!(
             "Convex Client Worker failed: {e:?}. Backing off for {delay:?} and retrying."
         );
-        // Keep taking requests while waiting, so they don't hang for as long
-        // as there is no connection.
-        let sleep = tokio::time::sleep(delay);
-        tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                _ = &mut sleep => break,
-                Some(client_request) = client_request_receiver.recv() => {
-                    handle_client_request(&mut base_client, &mut watch_sender, client_request)
-                        .await;
-                },
-            }
-        }
+        while_taking_requests(
+            tokio::time::sleep(delay),
+            &mut base_client,
+            &mut watch_sender,
+            &mut client_request_receiver,
+        )
+        .await;
 
         // Tell the sync protocol to reconnect followed by an immediate resend of
         // ongoing queries/mutations. It's important these happen together to
@@ -133,11 +131,20 @@ pub async fn worker<T: SyncProtocol>(
             .await;
         // Drop responses from the old connection, which would otherwise be
         // applied to the state reset for the new one.
-        while let Some(protocol_response) = protocol_response_receiver.recv().await {
-            if matches!(protocol_response, ProtocolResponse::ReconnectStarted) {
-                break;
+        let reconnect_started = async {
+            while let Some(protocol_response) = protocol_response_receiver.recv().await {
+                if matches!(protocol_response, ProtocolResponse::ReconnectStarted) {
+                    break;
+                }
             }
-        }
+        };
+        while_taking_requests(
+            reconnect_started,
+            &mut base_client,
+            &mut watch_sender,
+            &mut client_request_receiver,
+        )
+        .await;
         if base_client.restart().await {
             // Failed mutations had their optimistic updates undone.
             let _ = watch_sender.send(base_client.latest_results().clone());
@@ -159,6 +166,7 @@ async fn _worker_once<T: SyncProtocol>(
     communicate(
         base_client,
         protocol_response_receiver,
+        client_request_receiver,
         watch_sender,
         protocol_manager,
     )
@@ -173,14 +181,15 @@ async fn _worker_once<T: SyncProtocol>(
             communicate(
                 base_client,
                 protocol_response_receiver,
+                client_request_receiver,
                 watch_sender,
                 protocol_manager,
             )
             .await?;
         },
-        // TODO: this else branch will lead to an infinite loop if both channels
-        // are closed
-        else => (),
+        // Both channels are closed, so nothing is left to do. Wait to be
+        // aborted, rather than loop without ever waiting.
+        else => std::future::pending().await,
     }
     Ok(())
 }
@@ -190,7 +199,8 @@ async fn _worker_once<T: SyncProtocol>(
 /// This doesn't send anything to the server. The messages it queues are sent
 /// by the next [`communicate`], or after the next reconnect, which resends
 /// the query set and the ongoing mutations. So requests can be taken, and
-/// optimistic updates shown, while there is no connection.
+/// optimistic updates shown, while there is no connection. See
+/// [`while_taking_requests`].
 async fn handle_client_request(
     base_client: &mut BaseConvexClient,
     watch_sender: &mut broadcast::Sender<QueryResults>,
@@ -241,6 +251,31 @@ async fn handle_client_request(
         ClientRequest::Authenticate(fetcher) => {
             base_client.set_auth_fetcher(fetcher).await;
         },
+        ClientRequest::Sync(tx) => {
+            let _ = tx.send(());
+        },
+    }
+}
+
+/// Wait for `future`, taking requests from the client in the meantime.
+///
+/// The worker uses this wherever it waits on the connection, which can take
+/// as long as the client is offline. Requests made then would otherwise hang
+/// until it's back.
+async fn while_taking_requests<F: Future>(
+    future: F,
+    base_client: &mut BaseConvexClient,
+    watch_sender: &mut broadcast::Sender<QueryResults>,
+    client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
+) -> F::Output {
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            output = &mut future => return output,
+            Some(client_request) = client_request_receiver.recv() => {
+                handle_client_request(base_client, watch_sender, client_request).await;
+            },
+        }
     }
 }
 
@@ -248,6 +283,7 @@ async fn handle_client_request(
 async fn communicate<P: SyncProtocol>(
     base_client: &mut BaseConvexClient,
     protocol_response_receiver: &mut mpsc::UnboundedReceiver<ProtocolResponse>,
+    client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
     watch_sender: &mut broadcast::Sender<QueryResults>,
     protocol: &mut P,
 ) -> Result<(), ReconnectProtocolReason> {
@@ -267,9 +303,16 @@ async fn communicate<P: SyncProtocol>(
             _ => None,
         };
         // The send never waits on this worker, since responses are forwarded
-        // on an unbounded channel. A message whose send failed was dropped
-        // without being written.
-        if let (Ok(()), Some(request_id)) = (protocol.send(modification).await, request_id) {
+        // on an unbounded channel. It does wait for the connection, though. A
+        // message whose send failed was dropped without being written.
+        let sent = while_taking_requests(
+            protocol.send(modification),
+            base_client,
+            watch_sender,
+            client_request_receiver,
+        )
+        .await;
+        if let (Ok(()), Some(request_id)) = (sent, request_id) {
             base_client.mark_request_sent(request_id);
         }
     }
