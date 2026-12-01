@@ -7,6 +7,9 @@
 - `BaseConvexClient::receive_message` now also returns the query results when a
   mutation response undoes an optimistic update
 - Re-export `UdfPath` from `convex_sync_types`
+- Fix `subscribe`, `mutation` and `action` hanging, or failing with "channel
+  closed", while the client has no connection. The requests are now taken right
+  away and sent once the client reconnects
 
 # 0.11.1
 

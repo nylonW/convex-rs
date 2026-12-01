@@ -397,3 +397,57 @@ async fn test_optimistic_update_is_undone_when_the_mutation_fails() -> anyhow::R
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_requests_are_taken_while_disconnected() -> anyhow::Result<()> {
+    // Nothing listens on the server's address yet.
+    let server = FakeServer::start().await?;
+    let address = server.listener.local_addr()?;
+    let url = server.url()?;
+    drop(server);
+    let mut client = ConvexClient::new(&url).await?;
+    // Let the client fail to connect a few times.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Subscribing doesn't wait for the connection, and neither does the
+    // optimistic update of a mutation.
+    let mut subscription =
+        tokio::time::timeout(TIMEOUT, client.subscribe("messages:list", btreemap! {})).await??;
+    let path: UdfPath = "messages:list".parse()?;
+    let mut mutation_client = client.clone();
+    let mutation = tokio::spawn(async move {
+        mutation_client
+            .mutation_with_optimistic_update("messages:send", btreemap! {}, move |local_store| {
+                local_store.set_query(&path, &btreemap! {}, Some(list(&["b"])));
+            })
+            .await
+    });
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, subscription.next()).await?,
+        Some(FunctionResult::Value(list(&["b"])))
+    );
+
+    // Once the server is reachable, the client sends both.
+    let server = FakeServer {
+        listener: TcpListener::bind(address).await?,
+    };
+    let mut connection = tokio::time::timeout(Duration::from_secs(30), server.accept()).await??;
+    let (query_set, queries) = connection.receive_query_set().await?;
+    let request_id = connection.receive_mutation().await?;
+    connection
+        .send(mutation_response(request_id, Ok(Value::Null), Some(ts(1)?)))
+        .await?;
+    let (message, _) = transition(
+        StateVersion::initial(),
+        query_set,
+        ts(1)?,
+        queries[0],
+        list(&["b"]),
+    );
+    connection.send(message).await?;
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, mutation).await???,
+        FunctionResult::Value(Value::Null)
+    );
+    Ok(())
+}

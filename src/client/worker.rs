@@ -107,7 +107,19 @@ pub async fn worker<T: SyncProtocol>(
         tracing::error!(
             "Convex Client Worker failed: {e:?}. Backing off for {delay:?} and retrying."
         );
-        tokio::time::sleep(delay).await;
+        // Keep taking requests while waiting, so they don't hang for as long
+        // as there is no connection.
+        let sleep = tokio::time::sleep(delay);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                Some(client_request) = client_request_receiver.recv() => {
+                    handle_client_request(&mut base_client, &mut watch_sender, client_request)
+                        .await;
+                },
+            }
+        }
 
         // Tell the sync protocol to reconnect followed by an immediate resend of
         // ongoing queries/mutations. It's important these happen together to
@@ -157,103 +169,79 @@ async fn _worker_once<T: SyncProtocol>(
             handle_protocol_response(base_client, watch_sender, protocol_response)?;
         }
         Some(client_request) = client_request_receiver.recv() => {
-            match client_request {
-                ClientRequest::Subscribe(query, tx, request_sender) => {
-                    let watch = watch_sender.subscribe();
-                    let SubscribeRequest {
-                        udf_path,
-                        args,
-                    } =  query;
-                    let subscriber_id = base_client.subscribe(udf_path, args);
-                    communicate(
-                        base_client,
-                        protocol_response_receiver,
-                        watch_sender,
-                        protocol_manager,
-                    )
-                    .await?;
-
-                    let watch = BroadcastStream::new(watch);
-                    let subscription = QuerySubscription {
-                        subscriber_id,
-                        request_sender,
-                        watch,
-                        initial: base_client.latest_results().get(&subscriber_id).cloned(),
-                    };
-                    let _ = tx.send(subscription);
-                },
-                ClientRequest::Mutation(mutation, tx) => {
-                    let MutationRequest {
-                        udf_path,
-                        args,
-                        optimistic_update,
-                    } = mutation;
-                    let result_receiver = match optimistic_update {
-                        Some(optimistic_update) => {
-                            let result_receiver = base_client.mutation_with_optimistic_update(
-                                udf_path,
-                                args,
-                                optimistic_update,
-                            );
-                            // Show the update before the mutation is sent.
-                            let _ = watch_sender.send(base_client.latest_results().clone());
-                            result_receiver
-                        },
-                        None => base_client.mutation(udf_path, args),
-                    };
-                        communicate(
-                            base_client,
-                            protocol_response_receiver,
-                            watch_sender,
-                            protocol_manager,
-                        )
-                        .await?;
-                    let _ = tx.send(result_receiver);
-                },
-                ClientRequest::Action(action, tx) => {
-                    let ActionRequest {
-                        udf_path,
-                        args,
-                    } = action;
-                    let result_receiver = base_client
-                        .action(udf_path, args);
-                        communicate(
-                            base_client,
-                            protocol_response_receiver,
-                            watch_sender,
-                            protocol_manager,
-                        )
-                        .await?;
-                    let _ = tx.send(result_receiver);
-                },
-                ClientRequest::Unsubscribe(unsubscribe) => {
-                    let UnsubscribeRequest {subscriber_id} = unsubscribe;
-                    base_client.unsubscribe(subscriber_id);
-                    communicate(
-                        base_client,
-                        protocol_response_receiver,
-                        watch_sender,
-                        protocol_manager,
-                    )
-                    .await?;
-                },
-                ClientRequest::Authenticate(fetcher) => {
-                    base_client.set_auth_fetcher(fetcher).await;
-                    communicate(
-                        base_client,
-                        protocol_response_receiver,
-                        watch_sender,
-                        protocol_manager,
-                    )
-                    .await?;
-                },
-            }
+            handle_client_request(base_client, watch_sender, client_request).await;
+            communicate(
+                base_client,
+                protocol_response_receiver,
+                watch_sender,
+                protocol_manager,
+            )
+            .await?;
         },
         // TODO: this else branch will lead to an infinite loop if both channels
         // are closed
         else => (),
     }
     Ok(())
+}
+
+/// Apply a request from the client to the base client, and answer it.
+///
+/// This doesn't send anything to the server. The messages it queues are sent
+/// by the next [`communicate`], or after the next reconnect, which resends
+/// the query set and the ongoing mutations. So requests can be taken, and
+/// optimistic updates shown, while there is no connection.
+async fn handle_client_request(
+    base_client: &mut BaseConvexClient,
+    watch_sender: &mut broadcast::Sender<QueryResults>,
+    client_request: ClientRequest,
+) {
+    match client_request {
+        ClientRequest::Subscribe(query, tx, request_sender) => {
+            let watch = watch_sender.subscribe();
+            let SubscribeRequest { udf_path, args } = query;
+            let subscriber_id = base_client.subscribe(udf_path, args);
+            let subscription = QuerySubscription {
+                subscriber_id,
+                request_sender,
+                watch: BroadcastStream::new(watch),
+                initial: base_client.latest_results().get(&subscriber_id).cloned(),
+            };
+            let _ = tx.send(subscription);
+        },
+        ClientRequest::Mutation(mutation, tx) => {
+            let MutationRequest {
+                udf_path,
+                args,
+                optimistic_update,
+            } = mutation;
+            let result_receiver = match optimistic_update {
+                Some(optimistic_update) => {
+                    let result_receiver = base_client.mutation_with_optimistic_update(
+                        udf_path,
+                        args,
+                        optimistic_update,
+                    );
+                    // Show the update before the mutation is sent.
+                    let _ = watch_sender.send(base_client.latest_results().clone());
+                    result_receiver
+                },
+                None => base_client.mutation(udf_path, args),
+            };
+            let _ = tx.send(result_receiver);
+        },
+        ClientRequest::Action(action, tx) => {
+            let ActionRequest { udf_path, args } = action;
+            let _ = tx.send(base_client.action(udf_path, args));
+        },
+        ClientRequest::Unsubscribe(unsubscribe) => {
+            let UnsubscribeRequest { subscriber_id } = unsubscribe;
+            base_client.unsubscribe(subscriber_id);
+        },
+        ClientRequest::Authenticate(fetcher) => {
+            base_client.set_auth_fetcher(fetcher).await;
+        },
+    }
 }
 
 /// Flush all messages to the protocol while processing server mesages.
