@@ -56,7 +56,10 @@ pub use client::{
     ConvexClient,
     ConvexClientBuilder,
 };
-pub use sync::WebSocketState;
+pub use sync::{
+    ConnectionStatus,
+    WebSocketState,
+};
 
 pub mod base_client;
 #[doc(inline)]

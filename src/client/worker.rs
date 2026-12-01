@@ -60,6 +60,18 @@ pub enum ClientRequest {
     /// Answered once every server message handled so far has been passed on
     /// to the watchers of query results.
     Sync(oneshot::Sender<()>),
+    /// Forces an immediate reconnect (cancelling any backoff delay).
+    Reconnect(String),
+    /// Pauses the WebSocket connection until [`ClientRequest::Resume`].
+    Pause,
+    /// Resumes the WebSocket connection after [`ClientRequest::Pause`].
+    Resume,
+}
+
+enum WorkerInterrupt {
+    Failure(ReconnectProtocolReason),
+    ForceReconnect(String),
+    Pause,
 }
 
 pub struct MutationRequest {
@@ -92,7 +104,7 @@ pub async fn worker<T: SyncProtocol>(
 ) -> Infallible {
     let mut backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
     loop {
-        let e = loop {
+        let interrupt = loop {
             match _worker_once(
                 &mut protocol_response_receiver,
                 &mut client_request_receiver,
@@ -103,21 +115,60 @@ pub async fn worker<T: SyncProtocol>(
             .await
             {
                 Ok(()) => backoff.reset(),
-                Err(e) => break e,
+                Err(interrupt) => break interrupt,
             }
         };
 
-        let delay = backoff.fail(&mut rand::rng());
-        tracing::error!(
-            "Convex Client Worker failed: {e:?}. Backing off for {delay:?} and retrying."
-        );
-        while_taking_requests(
-            tokio::time::sleep(delay),
-            &mut base_client,
-            &mut watch_sender,
-            &mut client_request_receiver,
-        )
-        .await;
+        let reason = match interrupt {
+            WorkerInterrupt::Pause => {
+                pause_until_resumed(
+                    &mut protocol_response_receiver,
+                    &mut client_request_receiver,
+                    &mut watch_sender,
+                    &mut base_client,
+                    &mut protocol_manager,
+                )
+                .await;
+                backoff.reset();
+                continue;
+            },
+            WorkerInterrupt::ForceReconnect(reason) => {
+                backoff.reset();
+                reason
+            },
+            WorkerInterrupt::Failure(e) => {
+                let delay = backoff.fail(&mut rand::rng());
+                tracing::error!(
+                    "Convex Client Worker failed: {e:?}. Backing off for {delay:?} and retrying."
+                );
+                let wake = sleep_taking_requests(
+                    delay,
+                    &mut base_client,
+                    &mut watch_sender,
+                    &mut client_request_receiver,
+                )
+                .await;
+                match wake {
+                    SleepWake::Elapsed => e,
+                    SleepWake::Reconnect(reason) => {
+                        backoff.reset();
+                        reason
+                    },
+                    SleepWake::Pause => {
+                        pause_until_resumed(
+                            &mut protocol_response_receiver,
+                            &mut client_request_receiver,
+                            &mut watch_sender,
+                            &mut base_client,
+                            &mut protocol_manager,
+                        )
+                        .await;
+                        backoff.reset();
+                        continue;
+                    },
+                }
+            },
+        };
 
         // Tell the sync protocol to reconnect followed by an immediate resend of
         // ongoing queries/mutations. It's important these happen together to
@@ -125,7 +176,7 @@ pub async fn worker<T: SyncProtocol>(
         // resend_ongoing_queries_mutations will refresh the token first.
         protocol_manager
             .reconnect(ReconnectRequest {
-                reason: e,
+                reason,
                 max_observed_timestamp: base_client.max_observed_timestamp(),
             })
             .await;
@@ -138,13 +189,25 @@ pub async fn worker<T: SyncProtocol>(
                 }
             }
         };
-        while_taking_requests(
+        let paused_while_waiting = wait_taking_requests_or_pause(
             reconnect_started,
             &mut base_client,
             &mut watch_sender,
             &mut client_request_receiver,
         )
         .await;
+        if paused_while_waiting {
+            pause_until_resumed(
+                &mut protocol_response_receiver,
+                &mut client_request_receiver,
+                &mut watch_sender,
+                &mut base_client,
+                &mut protocol_manager,
+            )
+            .await;
+            backoff.reset();
+            continue;
+        }
         if base_client.restart().await {
             // Failed mutations had their optimistic updates undone.
             let _ = watch_sender.send(base_client.latest_results().clone());
@@ -154,13 +217,112 @@ pub async fn worker<T: SyncProtocol>(
     }
 }
 
+enum SleepWake {
+    Elapsed,
+    Reconnect(String),
+    Pause,
+}
+
+async fn sleep_taking_requests(
+    delay: Duration,
+    base_client: &mut BaseConvexClient,
+    watch_sender: &mut broadcast::Sender<QueryResults>,
+    client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
+) -> SleepWake {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = &mut sleep => return SleepWake::Elapsed,
+            Some(client_request) = client_request_receiver.recv() => {
+                match client_request {
+                    ClientRequest::Reconnect(reason) => return SleepWake::Reconnect(reason),
+                    ClientRequest::Pause => return SleepWake::Pause,
+                    ClientRequest::Resume => {},
+                    other => handle_client_request(base_client, watch_sender, other).await,
+                }
+            },
+        }
+    }
+}
+
+async fn wait_taking_requests_or_pause<F: Future>(
+    future: F,
+    base_client: &mut BaseConvexClient,
+    watch_sender: &mut broadcast::Sender<QueryResults>,
+    client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
+) -> bool {
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            _ = &mut future => return false,
+            Some(client_request) = client_request_receiver.recv() => {
+                match client_request {
+                    ClientRequest::Pause => return true,
+                    ClientRequest::Reconnect(_) | ClientRequest::Resume => {},
+                    other => handle_client_request(base_client, watch_sender, other).await,
+                }
+            },
+        }
+    }
+}
+
+async fn pause_until_resumed<T: SyncProtocol>(
+    protocol_response_receiver: &mut mpsc::UnboundedReceiver<ProtocolResponse>,
+    client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
+    watch_sender: &mut broadcast::Sender<QueryResults>,
+    base_client: &mut BaseConvexClient,
+    protocol_manager: &mut T,
+) {
+    protocol_manager.pause().await;
+    loop {
+        tokio::select! {
+            _ = protocol_response_receiver.recv() => {
+                // Discard stale messages from the closing socket while paused.
+            },
+            Some(client_request) = client_request_receiver.recv() => {
+                match client_request {
+                    ClientRequest::Resume => break,
+                    ClientRequest::Pause | ClientRequest::Reconnect(_) => {},
+                    other => handle_client_request(base_client, watch_sender, other).await,
+                }
+            },
+            else => std::future::pending::<()>().await,
+        }
+    }
+    protocol_manager
+        .reconnect(ReconnectRequest {
+            reason: "Resume".to_string(),
+            max_observed_timestamp: base_client.max_observed_timestamp(),
+        })
+        .await;
+    protocol_manager.resume().await;
+    let reconnect_started = async {
+        while let Some(protocol_response) = protocol_response_receiver.recv().await {
+            if matches!(protocol_response, ProtocolResponse::ReconnectStarted) {
+                break;
+            }
+        }
+    };
+    while_taking_requests(
+        reconnect_started,
+        base_client,
+        watch_sender,
+        client_request_receiver,
+    )
+    .await;
+    if base_client.restart().await {
+        let _ = watch_sender.send(base_client.latest_results().clone());
+    }
+}
+
 async fn _worker_once<T: SyncProtocol>(
     protocol_response_receiver: &mut mpsc::UnboundedReceiver<ProtocolResponse>,
     client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
     watch_sender: &mut broadcast::Sender<QueryResults>,
     base_client: &mut BaseConvexClient,
     protocol_manager: &mut T,
-) -> Result<(), ReconnectProtocolReason> {
+) -> Result<(), WorkerInterrupt> {
     // If there are any outgoing messages to flush (e.g. from an outer reconnect),
     // do so first.
     communicate(
@@ -174,18 +336,26 @@ async fn _worker_once<T: SyncProtocol>(
 
     tokio::select! {
         Some(protocol_response) = protocol_response_receiver.recv() => {
-            handle_protocol_response(base_client, watch_sender, protocol_response)?;
+            handle_protocol_response(base_client, watch_sender, protocol_response)
+                .map_err(WorkerInterrupt::Failure)?;
         }
         Some(client_request) = client_request_receiver.recv() => {
-            handle_client_request(base_client, watch_sender, client_request).await;
-            communicate(
-                base_client,
-                protocol_response_receiver,
-                client_request_receiver,
-                watch_sender,
-                protocol_manager,
-            )
-            .await?;
+            match client_request {
+                ClientRequest::Reconnect(reason) => return Err(WorkerInterrupt::ForceReconnect(reason)),
+                ClientRequest::Pause => return Err(WorkerInterrupt::Pause),
+                ClientRequest::Resume => {},
+                other => {
+                    handle_client_request(base_client, watch_sender, other).await;
+                    communicate(
+                        base_client,
+                        protocol_response_receiver,
+                        client_request_receiver,
+                        watch_sender,
+                        protocol_manager,
+                    )
+                    .await?;
+                },
+            }
         },
         // Both channels are closed, so nothing is left to do. Wait to be
         // aborted, rather than loop without ever waiting.
@@ -254,6 +424,7 @@ async fn handle_client_request(
         ClientRequest::Sync(tx) => {
             let _ = tx.send(());
         },
+        ClientRequest::Reconnect(_) | ClientRequest::Pause | ClientRequest::Resume => {},
     }
 }
 
@@ -286,13 +457,14 @@ async fn communicate<P: SyncProtocol>(
     client_request_receiver: &mut mpsc::UnboundedReceiver<ClientRequest>,
     watch_sender: &mut broadcast::Sender<QueryResults>,
     protocol: &mut P,
-) -> Result<(), ReconnectProtocolReason> {
+) -> Result<(), WorkerInterrupt> {
     loop {
         // Handle responses that arrived during the last send, so after an
         // error the remaining messages are resent after the reconnect rather
         // than written to a failed connection.
         while let Ok(protocol_response) = protocol_response_receiver.try_recv() {
-            handle_protocol_response(base_client, watch_sender, protocol_response)?;
+            handle_protocol_response(base_client, watch_sender, protocol_response)
+                .map_err(WorkerInterrupt::Failure)?;
         }
         let Some(modification) = base_client.pop_next_message() else {
             return Ok(());
@@ -305,13 +477,21 @@ async fn communicate<P: SyncProtocol>(
         // The send never waits on this worker, since responses are forwarded
         // on an unbounded channel. It does wait for the connection, though. A
         // message whose send failed was dropped without being written.
-        let sent = while_taking_requests(
-            protocol.send(modification),
-            base_client,
-            watch_sender,
-            client_request_receiver,
-        )
-        .await;
+        let send_fut = protocol.send(modification);
+        tokio::pin!(send_fut);
+        let sent = loop {
+            tokio::select! {
+                res = &mut send_fut => break res,
+                Some(client_request) = client_request_receiver.recv() => {
+                    match client_request {
+                        ClientRequest::Reconnect(reason) => return Err(WorkerInterrupt::ForceReconnect(reason)),
+                        ClientRequest::Pause => return Err(WorkerInterrupt::Pause),
+                        ClientRequest::Resume => {},
+                        other => handle_client_request(base_client, watch_sender, other).await,
+                    }
+                },
+            }
+        };
         if let (Ok(()), Some(request_id)) = (sent, request_id) {
             base_client.mark_request_sent(request_id);
         }

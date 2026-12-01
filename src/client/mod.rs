@@ -50,6 +50,7 @@ use crate::{
     },
     sync::{
         web_socket_manager::WebSocketManager,
+        ConnectionStatus,
         SyncProtocol,
         WebSocketState,
     },
@@ -159,6 +160,7 @@ impl ConvexClient {
             ws_url,
             response_sender,
             builder.on_state_change,
+            builder.on_connection_status,
             client_id.as_str(),
         )
         .await?;
@@ -482,6 +484,26 @@ impl ConvexClient {
             .send(ClientRequest::Authenticate(Some(fetcher)))
             .expect("INTERNAL BUG: Worker has gone away");
     }
+    /// Forces an immediate WebSocket reconnect, cancelling any backoff timer
+    /// and re-authenticating / resending active subscriptions and pending
+    /// mutations.
+    pub fn reconnect(&self, reason: impl Into<String>) {
+        let _ = self
+            .request_sender
+            .send(ClientRequest::Reconnect(reason.into()));
+    }
+
+    /// Closes the underlying WebSocket connection and pauses reconnect attempts
+    /// until [`ConvexClient::resume`] is called. Subscriptions and optimistic
+    /// mutations continue to work locally while paused.
+    pub fn pause(&self) {
+        let _ = self.request_sender.send(ClientRequest::Pause);
+    }
+
+    /// Resumes the WebSocket connection after [`ConvexClient::pause`].
+    pub fn resume(&self) {
+        let _ = self.request_sender.send(ClientRequest::Resume);
+    }
 }
 
 fn deployment_to_ws_url(mut deployment_url: Url) -> anyhow::Result<Url> {
@@ -502,6 +524,7 @@ pub struct ConvexClientBuilder {
     deployment_url: String,
     client_id: Option<String>,
     on_state_change: Option<mpsc::Sender<WebSocketState>>,
+    on_connection_status: Option<mpsc::Sender<ConnectionStatus>>,
 }
 
 impl ConvexClientBuilder {
@@ -511,6 +534,7 @@ impl ConvexClientBuilder {
             deployment_url: deployment_url.to_string(),
             client_id: None,
             on_state_change: None,
+            on_connection_status: None,
         }
     }
 
@@ -524,6 +548,16 @@ impl ConvexClientBuilder {
     /// state.
     pub fn with_on_state_change(mut self, on_state_change: mpsc::Sender<WebSocketState>) -> Self {
         self.on_state_change = Some(on_state_change);
+        self
+    }
+
+    /// Set a channel to be notified of detailed WebSocket connection status
+    /// updates (connected, retry count, has-ever-connected, paused).
+    pub fn with_on_connection_status(
+        mut self,
+        on_connection_status: mpsc::Sender<ConnectionStatus>,
+    ) -> Self {
+        self.on_connection_status = Some(on_connection_status);
         self
     }
 

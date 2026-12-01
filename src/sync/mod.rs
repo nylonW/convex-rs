@@ -40,6 +40,20 @@ pub enum WebSocketState {
     Connecting,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Detailed status of the Convex WebSocket connection.
+pub struct ConnectionStatus {
+    /// Whether the WebSocket is currently open and connected.
+    pub is_connected: bool,
+    /// Number of consecutive failed connection attempts since the last
+    /// successful connection.
+    pub connection_retries: u32,
+    /// Whether this client has successfully connected at least once.
+    pub has_ever_connected: bool,
+    /// Whether the connection is currently paused by the caller.
+    pub is_paused: bool,
+}
+
 #[async_trait]
 pub trait SyncProtocol: Send + Sized {
     async fn open(
@@ -48,6 +62,7 @@ pub trait SyncProtocol: Send + Sized {
         // can itself be waiting on the protocol.
         on_response: mpsc::UnboundedSender<ProtocolResponse>,
         on_state_change: Option<mpsc::Sender<WebSocketState>>,
+        on_connection_status: Option<mpsc::Sender<ConnectionStatus>>,
         client_id: &str,
     ) -> anyhow::Result<Self>;
     /// Send `message` on the WebSocket. Returns once the message was written,
@@ -56,4 +71,9 @@ pub trait SyncProtocol: Send + Sized {
     /// message was dropped without being written.
     async fn send(&mut self, message: ClientMessage) -> anyhow::Result<()>;
     async fn reconnect(&mut self, request: ReconnectRequest);
+    /// Closes the underlying connection and stops reconnect attempts until
+    /// [`SyncProtocol::resume`] is called.
+    async fn pause(&mut self) {}
+    /// Resumes connecting after [`SyncProtocol::pause`].
+    async fn resume(&mut self) {}
 }
