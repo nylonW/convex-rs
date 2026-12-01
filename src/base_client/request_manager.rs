@@ -172,6 +172,11 @@ impl RequestManager {
         rx
     }
 
+    /// Whether the request hasn't completed or failed yet.
+    pub fn is_ongoing(&self, request_id: &RequestId) -> bool {
+        self.ongoing_requests.contains_key(request_id)
+    }
+
     /// Record that a request's message was handed to the WebSocket.
     pub fn mark_sent(&mut self, request_id: &RequestId) {
         if let Some((request, _)) = self.ongoing_requests.get_mut(request_id) {

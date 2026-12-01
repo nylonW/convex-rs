@@ -9,6 +9,7 @@ use anyhow::Context;
 use convex_sync_types::{
     AuthenticationToken,
     ClientMessage,
+    ErrorPayload,
     LogLinesMessage,
     QueryId,
     QuerySetModification,
@@ -16,6 +17,7 @@ use convex_sync_types::{
     StateModification,
     StateVersion,
     Timestamp,
+    UdfPath,
 };
 use futures::{
     SinkExt,
@@ -29,6 +31,7 @@ use tokio::{
         TcpStream,
     },
     sync::Notify,
+    task::JoinHandle,
 };
 use tokio_tungstenite::{
     accept_async,
@@ -117,6 +120,15 @@ impl FakeConnection {
         }
     }
 
+    /// Waits for the client to send a mutation, and returns its request ID.
+    async fn receive_mutation(&mut self) -> anyhow::Result<u32> {
+        loop {
+            if let ClientMessage::Mutation { request_id, .. } = self.receive().await? {
+                return Ok(request_id);
+            }
+        }
+    }
+
     async fn receive_authenticate(&mut self) -> anyhow::Result<AuthenticationToken> {
         loop {
             if let ClientMessage::Authenticate { token, .. } = self.receive().await? {
@@ -159,6 +171,43 @@ fn transition(
         server_ts: None,
     };
     (message, end)
+}
+
+fn mutation_response(
+    request_id: u32,
+    result: Result<Value, ErrorPayload<Value>>,
+    ts: Option<Timestamp>,
+) -> ServerMessage {
+    ServerMessage::MutationResponse {
+        request_id,
+        result,
+        ts,
+        log_lines: LogLinesMessage(vec![]),
+    }
+}
+
+fn list(items: &[&str]) -> Value {
+    Value::Array(items.iter().map(|item| Value::from(*item)).collect())
+}
+
+/// Performs a mutation in the background, with an optimistic update that
+/// appends "b" to the result of `messages:list`.
+fn send_message(client: &ConvexClient) -> JoinHandle<anyhow::Result<FunctionResult>> {
+    let mut client = client.clone();
+    tokio::spawn(async move {
+        let path: UdfPath = "messages:list".parse()?;
+        client
+            .mutation_with_optimistic_update("messages:send", btreemap! {}, move |local_store| {
+                let args = btreemap! {};
+                let Some(Value::Array(messages)) = local_store.get_query(&path, &args) else {
+                    return;
+                };
+                let mut messages = messages.clone();
+                messages.push("b".into());
+                local_store.set_query(&path, &args, Some(Value::Array(messages)));
+            })
+            .await
+    })
 }
 
 fn auth_error() -> ServerMessage {
@@ -255,5 +304,96 @@ async fn test_messages_from_the_previous_connection_are_ignored() -> anyhow::Res
     );
     // The stale transition didn't make the client reconnect again.
     assert!(!server.connects_within(Duration::from_secs(1)).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimistic_update_shows_until_the_mutation_is_reflected() -> anyhow::Result<()> {
+    let server = FakeServer::start().await?;
+    let mut client = ConvexClient::new(&server.url()?).await?;
+    let mut connection = server.accept().await?;
+    let mut subscription =
+        tokio::time::timeout(TIMEOUT, client.subscribe("messages:list", btreemap! {})).await??;
+    let (query_set, queries) = connection.receive_query_set().await?;
+    let (message, version) = transition(
+        StateVersion::initial(),
+        query_set,
+        ts(1)?,
+        queries[0],
+        list(&["a"]),
+    );
+    connection.send(message).await?;
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, subscription.next()).await?,
+        Some(FunctionResult::Value(list(&["a"])))
+    );
+
+    // The update shows without anything from the server.
+    let mutation = send_message(&client);
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, subscription.next()).await?,
+        Some(FunctionResult::Value(list(&["a", "b"])))
+    );
+    let request_id = connection.receive_mutation().await?;
+
+    // The mutation commits. Once the query results reflect it, they replace
+    // the update, and the mutation completes.
+    connection
+        .send(mutation_response(request_id, Ok(Value::Null), Some(ts(2)?)))
+        .await?;
+    let (message, _) = transition(version, query_set, ts(2)?, queries[0], list(&["a", "b"]));
+    connection.send(message).await?;
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, mutation).await???,
+        FunctionResult::Value(Value::Null)
+    );
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, subscription.next()).await?,
+        Some(FunctionResult::Value(list(&["a", "b"])))
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optimistic_update_is_undone_when_the_mutation_fails() -> anyhow::Result<()> {
+    let server = FakeServer::start().await?;
+    let mut client = ConvexClient::new(&server.url()?).await?;
+    let mut connection = server.accept().await?;
+    let mut subscription =
+        tokio::time::timeout(TIMEOUT, client.subscribe("messages:list", btreemap! {})).await??;
+    let (query_set, queries) = connection.receive_query_set().await?;
+    let (message, _) = transition(
+        StateVersion::initial(),
+        query_set,
+        ts(1)?,
+        queries[0],
+        list(&["a"]),
+    );
+    connection.send(message).await?;
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, subscription.next()).await?,
+        Some(FunctionResult::Value(list(&["a"])))
+    );
+
+    let mutation = send_message(&client);
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, subscription.next()).await?,
+        Some(FunctionResult::Value(list(&["a", "b"])))
+    );
+    let request_id = connection.receive_mutation().await?;
+
+    let error = ErrorPayload::Message("the mutation threw".into());
+    connection
+        .send(mutation_response(request_id, Err(error), None))
+        .await?;
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, subscription.next()).await?,
+        Some(FunctionResult::Value(list(&["a"])))
+    );
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, mutation).await???,
+        FunctionResult::ErrorMessage("the mutation threw".into())
+    );
     Ok(())
 }

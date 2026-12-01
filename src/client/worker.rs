@@ -20,6 +20,7 @@ use crate::{
     base_client::{
         AuthTokenFetcher,
         BaseConvexClient,
+        OptimisticUpdate,
         SubscriberId,
     },
     client::{
@@ -60,6 +61,7 @@ pub enum ClientRequest {
 pub struct MutationRequest {
     pub udf_path: UdfPath,
     pub args: BTreeMap<String, Value>,
+    pub optimistic_update: Option<OptimisticUpdate>,
 }
 
 pub struct ActionRequest {
@@ -124,7 +126,10 @@ pub async fn worker<T: SyncProtocol>(
                 break;
             }
         }
-        base_client.resend_ongoing_queries_mutations().await;
+        if base_client.restart().await {
+            // Failed mutations had their optimistic updates undone.
+            let _ = watch_sender.send(base_client.latest_results().clone());
+        }
         // We'll flush messages from base_client inside the next call to
         // `_worker_once`.
     }
@@ -181,9 +186,21 @@ async fn _worker_once<T: SyncProtocol>(
                     let MutationRequest {
                         udf_path,
                         args,
+                        optimistic_update,
                     } = mutation;
-                    let result_receiver = base_client
-                        .mutation(udf_path, args);
+                    let result_receiver = match optimistic_update {
+                        Some(optimistic_update) => {
+                            let result_receiver = base_client.mutation_with_optimistic_update(
+                                udf_path,
+                                args,
+                                optimistic_update,
+                            );
+                            // Show the update before the mutation is sent.
+                            let _ = watch_sender.send(base_client.latest_results().clone());
+                            result_receiver
+                        },
+                        None => base_client.mutation(udf_path, args),
+                    };
                         communicate(
                             base_client,
                             protocol_response_receiver,

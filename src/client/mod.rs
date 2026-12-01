@@ -31,6 +31,8 @@ use crate::SubscriberId;
 use crate::{
     base_client::{
         BaseConvexClient,
+        OptimisticLocalStore,
+        OptimisticUpdate,
         QueryResults,
     },
     client::{
@@ -55,6 +57,8 @@ use crate::{
     FunctionResult,
 };
 
+#[cfg(test)]
+mod server_tests;
 pub mod subscription;
 mod worker;
 
@@ -267,10 +271,70 @@ impl ConvexClient {
         name: &str,
         args: BTreeMap<String, Value>,
     ) -> anyhow::Result<FunctionResult> {
+        self.send_mutation(name, args, None).await
+    }
+
+    /// Perform a mutation `name` with `args`, and apply `optimistic_update`
+    /// to the local query results until the mutation completes.
+    ///
+    /// The update shows the expected outcome of the mutation right away,
+    /// without waiting for the server. Subscriptions see it as soon as the
+    /// mutation is requested. Once the mutation succeeds, the update is
+    /// replaced by the query results from the server that reflect the
+    /// mutation's write, in a single step. If the mutation fails, the update
+    /// is undone.
+    ///
+    /// The update runs again each time the server sends new query results
+    /// while the mutation is in flight. So it must give the same outcome every
+    /// time it runs on the same results, and it must not panic.
+    ///
+    /// ```no_run
+    /// # use convex::{ConvexClient, UdfPath, Value};
+    /// # #[tokio::main]
+    /// # async fn main() -> anyhow::Result<()> {
+    /// let mut client = ConvexClient::new("https://cool-music-123.convex.cloud").await?;
+    /// let list_messages: UdfPath = "listMessages".parse()?;
+    /// let result = client.mutation_with_optimistic_update(
+    ///     "sendMessage",
+    ///     maplit::btreemap!{ "body".into() => "Let it be.".into() },
+    ///     move |local_store| {
+    ///         let no_args = maplit::btreemap!{};
+    ///         let Some(Value::Array(messages)) = local_store.get_query(&list_messages, &no_args)
+    ///         else {
+    ///             return;
+    ///         };
+    ///         let mut messages = messages.clone();
+    ///         messages.push("Let it be.".into());
+    ///         local_store.set_query(&list_messages, &no_args, Some(Value::Array(messages)));
+    ///     },
+    /// ).await?;
+    /// println!("{result:?}");
+    /// # Ok(())
+    /// # }
+    pub async fn mutation_with_optimistic_update(
+        &mut self,
+        name: &str,
+        args: BTreeMap<String, Value>,
+        optimistic_update: impl Fn(&mut OptimisticLocalStore<'_>) + Send + Sync + 'static,
+    ) -> anyhow::Result<FunctionResult> {
+        self.send_mutation(name, args, Some(Box::new(optimistic_update)))
+            .await
+    }
+
+    async fn send_mutation(
+        &mut self,
+        name: &str,
+        args: BTreeMap<String, Value>,
+        optimistic_update: Option<OptimisticUpdate>,
+    ) -> anyhow::Result<FunctionResult> {
         let (tx, rx) = oneshot::channel();
 
         let udf_path: UdfPath = name.parse()?;
-        let request = MutationRequest { udf_path, args };
+        let request = MutationRequest {
+            udf_path,
+            args,
+            optimistic_update,
+        };
 
         self.request_sender
             .send(ClientRequest::Mutation(request, tx))?;

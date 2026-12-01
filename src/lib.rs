@@ -63,9 +63,14 @@ pub mod base_client;
 pub use base_client::{
     AuthTokenFetcher,
     FunctionResult,
+    OptimisticLocalStore,
+    OptimisticUpdate,
     QueryResults,
     SubscriberId,
 };
-pub use convex_sync_types::AuthenticationToken;
+pub use convex_sync_types::{
+    AuthenticationToken,
+    UdfPath,
+};
 
 mod sync;

@@ -1,3 +1,13 @@
+# Unreleased
+
+- Added optimistic updates. `ConvexClient::mutation_with_optimistic_update` and
+  `BaseConvexClient::mutation_with_optimistic_update` take an update that
+  changes the local query results until the mutation completes (matches TS/JS
+  client)
+- `BaseConvexClient::receive_message` now also returns the query results when a
+  mutation response undoes an optimistic update
+- Re-export `UdfPath` from `convex_sync_types`
+
 # 0.11.1
 
 - Fix for testing infra issue in 0.11.0
