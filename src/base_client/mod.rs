@@ -23,6 +23,7 @@ use convex_sync_types::{
     QueryId,
     QuerySetModification,
     QuerySetVersion,
+    SerializedQueryJournal,
     SessionRequestSeqNumber,
     StateModification,
     StateVersion,
@@ -87,6 +88,10 @@ struct LocalQuery {
     /// Must be incremented each time a new subscription is added, and never
     /// decremented.
     subscription_index: usize,
+    /// What the server last said it needs to run the query the same way
+    /// again, if it has said so yet. For a paginated query, that's where its
+    /// page ends.
+    journal: Option<SerializedQueryJournal>,
 }
 
 /// An identifier for a single subscriber to a query.
@@ -164,6 +169,7 @@ impl LocalSyncState {
             args,
             num_subscribers: 1,
             subscription_index: 0,
+            journal: None,
         };
 
         self.query_set.insert(query_token.clone(), query);
@@ -214,6 +220,29 @@ impl LocalSyncState {
         self.query_id_to_token.get(&query_id).cloned()
     }
 
+    /// Remember the journals in a transition, to send them back when the
+    /// queries are resent after a reconnect.
+    fn save_query_journals(&mut self, modifications: &[StateModification<Value>]) {
+        for modification in modifications {
+            let (query_id, journal) = match modification {
+                StateModification::QueryUpdated {
+                    query_id, journal, ..
+                }
+                | StateModification::QueryFailed {
+                    query_id, journal, ..
+                } => (query_id, journal),
+                StateModification::QueryRemoved { .. } => continue,
+            };
+            // We may have unsubscribed from the query already.
+            let Some(query_token) = self.query_id_to_token.get(query_id) else {
+                continue;
+            };
+            if let Some(local_query) = self.query_set.get_mut(query_token) {
+                local_query.journal = Some(journal.clone());
+            }
+        }
+    }
+
     fn authenticate(&mut self, token: AuthenticationToken) -> ClientMessage {
         self.token = token.clone();
         let base_version = self.identity_version;
@@ -259,7 +288,10 @@ impl LocalSyncState {
                     Value::Object(local_query.args.clone()).into()
                 ])
                 .expect("Could not serialize query arguments"),
-                journal: None,
+                // So a paginated query keeps the page it had. Otherwise it
+                // would start over with a page of its original size, and no
+                // longer line up with the pages after it.
+                journal: local_query.journal.clone(),
                 component_path: None,
             });
             modifications.push(add)
@@ -692,8 +724,13 @@ impl BaseConvexClient {
         message: ServerMessage,
     ) -> Result<Option<QueryResults>, ReconnectProtocolReason> {
         match message {
-            ServerMessage::Transition { end_version, .. } => {
+            ServerMessage::Transition {
+                end_version,
+                ref modifications,
+                ..
+            } => {
                 self.observe_timestamp(end_version.ts);
+                self.state.save_query_journals(modifications);
                 self.remote_query_set.transition(message)?;
                 let completed_requests = self
                     .request_manager

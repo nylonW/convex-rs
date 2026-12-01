@@ -447,3 +447,51 @@ async fn test_reconnect_without_failed_mutations_doesnt_change_results() {
     assert!(!t.client.restart().await);
     assert_eq!(t.result(messages), Some(list(&["a", "b"])));
 }
+
+#[tokio::test]
+async fn test_queries_are_resent_with_their_journal() {
+    let mut t = Harness::new();
+    let (_, paginated) = t.subscribe("messages:page", btreemap! {});
+    let (_, plain) = t.subscribe("messages:list", btreemap! {});
+    let end_version = StateVersion {
+        ts: timestamp(1),
+        ..t.version
+    };
+    let updated = |query_id, journal: Option<&str>| StateModification::QueryUpdated {
+        query_id,
+        value: Value::Null,
+        journal: journal.map(String::from),
+        log_lines: LogLinesMessage(vec![]),
+    };
+    t.client
+        .receive_message(ServerMessage::Transition {
+            start_version: t.version,
+            end_version,
+            modifications: vec![
+                updated(paginated, Some("the page ends here")),
+                updated(plain, None),
+            ],
+            client_clock_skew: None,
+            server_ts: None,
+        })
+        .expect("the transition failed");
+
+    t.client.resend_ongoing_queries_mutations().await;
+    let mut journals = BTreeMap::new();
+    while let Some(message) = t.client.pop_next_message() {
+        if let ClientMessage::ModifyQuerySet { modifications, .. } = message {
+            for modification in modifications {
+                if let QuerySetModification::Add(query) = modification {
+                    journals.insert(query.query_id, query.journal);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        journals,
+        btreemap! {
+            paginated => Some(Some("the page ends here".to_string())),
+            plain => Some(None),
+        }
+    );
+}

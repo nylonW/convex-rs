@@ -14,6 +14,8 @@
   sent the query results that reflect the write
 - Fix a task that kept a thread busy forever when the client was dropped while
   its connection was failing
+- Resend each query with its journal after a reconnect, so a paginated query
+  keeps the page it had (matches TS/JS client)
 - Disable Nagle's algorithm on the WebSocket's connection, so a message sent
   right after another one isn't held back
 
